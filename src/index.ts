@@ -6,6 +6,20 @@ type ToolCallEvent = {
 	input: Record<string, unknown>;
 };
 
+type ToolResultEvent = ToolCallEvent & {
+	isError: boolean;
+};
+
+type ExecResult = {
+	code: number;
+	stdout: string;
+	stderr: string;
+};
+
+import { registerBashPolicy } from "./bash-policy.js";
+import { registerGrepPolicy } from "./grep-policy.js";
+import { registerReadPolicy } from "./read-policy.js";
+
 type ExtensionAPI = {
 	on(event: "session_start" | "agent_start", handler: () => Promise<void> | void): void;
 	on(
@@ -14,10 +28,15 @@ type ExtensionAPI = {
 			event: ToolCallEvent,
 		) => Promise<{ block: true; reason: string } | undefined> | { block: true; reason: string } | undefined,
 	): void;
+	on(event: "tool_result", handler: (event: ToolResultEvent) => Promise<void> | void): void;
+	exec(command: string, args: string[], options?: { timeout?: number }): Promise<ExecResult>;
+	registerTool: (tool: unknown) => void;
 };
 
 let history: string[] = [];
 let loopDetectionCount = 0;
+let jjStatusQueue = Promise.resolve();
+let jjInitAttempted = false;
 
 // ── Message templates ────────────────────────────────────────────────
 // 10 escalation levels, each with 10 templates.
@@ -246,12 +265,47 @@ export function resetRepeatToolCallGuard() {
 	loopDetectionCount = 0;
 }
 
+export function shouldRunJjStatus(event: ToolResultEvent): boolean {
+	return !event.isError && (event.toolName === "edit" || event.toolName === "write");
+}
+
+function runJjStatus(pi: ExtensionAPI): Promise<void> {
+	jjStatusQueue = jjStatusQueue.then(async () => {
+		try {
+			await pi.exec("jj", ["st"], { timeout: 5_000 });
+		} catch {
+			if (jjInitAttempted) return;
+			jjInitAttempted = true;
+			try {
+				await pi.exec("jj", ["git", "init", "--colocate"], { timeout: 5_000 });
+				await pi.exec("jj", ["st"], { timeout: 5_000 });
+			} catch {
+				// silent: jj missing, unavailable, or repo init failed
+			}
+		}
+	});
+	return jjStatusQueue;
+}
+
+function registerPolicies(pi: ExtensionAPI) {
+	const registerTool = (tool: unknown) => pi.registerTool(tool);
+	// Built-in overrides only (grep/read/bash). Capital Cursor names (Grep/Shell/Read/…)
+	// belong to pi-xai-oauth and must not be double-registered.
+	registerGrepPolicy({ registerTool });
+	registerReadPolicy({ registerTool });
+	registerBashPolicy({ registerTool });
+}
+
 export default function (pi: ExtensionAPI) {
+	registerPolicies(pi);
 	pi.on("session_start", async () => resetRepeatToolCallGuard());
 	pi.on("agent_start", async () => resetRepeatToolCallGuard());
 	pi.on("tool_call", async (event) => {
 		const reason = repeatToolCallReason(event);
 		return reason ? { block: true, reason } : undefined;
+	});
+	pi.on("tool_result", async (event) => {
+		if (shouldRunJjStatus(event)) await runJjStatus(pi);
 	});
 }
 
@@ -308,6 +362,10 @@ if (import.meta.url === `file://${process.argv[1]}`) {
 	const level1Msgs = messages.slice(0, 1);
 	const level10Msgs = messages.slice(11);
 	console.assert(level1Msgs.length > 0 && level10Msgs.length > 0, "Should have messages at different levels");
+	console.assert(shouldRunJjStatus({ toolName: "edit", input: {}, isError: false }));
+	console.assert(shouldRunJjStatus({ toolName: "write", input: {}, isError: false }));
+	console.assert(!shouldRunJjStatus({ toolName: "write", input: {}, isError: true }));
+	console.assert(!shouldRunJjStatus({ toolName: "read", input: {}, isError: false }));
 
 	console.log("✅ All assertions passed.");
 	console.log(`📊 ${TEMPLATES.length} levels × 10 templates = ${TEMPLATES.length * 10} unique messages`);

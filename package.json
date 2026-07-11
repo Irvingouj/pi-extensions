@@ -3,9 +3,9 @@
 	"type": "module",
 	"private": true,
 	"scripts": {
-		"build": "bash scripts/build.sh",
 		"check": "tsc --noEmit",
-		"self-check": "tsx src/index.ts"
+		"self-check": "tsx src/index.ts",
+		"test": "tsx src/grep-policy.test.ts && tsx src/read-policy.test.ts && tsx src/bash-policy.test.ts"
 	},
 	"pi": {
 		"extensions": [
@@ -13,8 +13,12 @@
 		]
 	},
 	"devDependencies": {
+		"@earendil-works/pi-coding-agent": "^0.80.0",
 		"@types/node": "^26.1.0",
 		"tsx": "^4.20.3",
 		"typescript": "^5.9.2"
+	},
+	"dependencies": {
+		"ripgrep": "^0.3.1"
 	}
 }

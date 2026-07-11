@@ -18,12 +18,13 @@ Loop guard + **grep** / **read** / **bash** policy for [pi](https://pi.dev). **N
 - Default **400** lines when `limit` omitted (max **800**).
 - Prefer **offset** + **limit**; ~6k token cap on text.
 
-### bash / Shell
+### bash
 
 - Default **timeout 30s** when omitted (max **600s**).
-- Inline output capped to last ~**200** lines / **24KB** / ~**6k** tokens.
-- Full output saved to a **temp file** — use **read** with `offset`/`limit` (do not re-dump into context).
-- Overrides built-in **`bash` only** (not capital `Shell` — pi-xai-oauth Composer shim).
+- Large output: model sees the **tail only** (last ~**200** lines / **24KB** / ~**6k** tokens) — never the head.
+- Full log written under the OS temp dir (`os.tmpdir()` → `$TMPDIR` / `/tmp` / macOS `/var/folders/…`).
+- Use **read** with `offset`/`limit` on that path (do not re-run the command to dump everything).
+- Overrides built-in **`bash` only** (not capital `Shell`).
 
 ## Install (once)
 

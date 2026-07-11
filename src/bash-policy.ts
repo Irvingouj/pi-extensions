@@ -1,9 +1,9 @@
 import { createBashTool } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { randomBytes } from "node:crypto";
-import { mkdtemp, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
 import { estimateTokens } from "./token-estimate.js";
 
@@ -13,15 +13,20 @@ type BashPolicyHost = Pick<ExtensionAPI, "registerTool">;
 export const DEFAULT_BASH_TIMEOUT_SECONDS = 30;
 /** Hard max timeout (seconds). */
 export const MAX_BASH_TIMEOUT_SECONDS = 600;
-/** Inline line budget (tighter than stock 2000). */
+/** Inline line budget (tighter than stock 2000) — last N lines only. */
 export const MAX_BASH_INLINE_LINES = 200;
-/** Inline byte budget (tighter than stock 50KB). */
+/** Inline byte budget (tighter than stock 50KB) — last N bytes only. */
 export const MAX_BASH_INLINE_BYTES = 24 * 1024;
-/** Token budget safety net on top of line/byte caps. */
+/** Token budget safety net on top of line/byte caps (tail). */
 export const MAX_BASH_OUTPUT_TOKENS = 6_000;
 
+/** OS temp root used for full bash logs (`TMPDIR` / `/tmp` / platform equivalent). */
+export function bashLogTempRoot(): string {
+	return tmpdir();
+}
+
 export const BASH_OUTPUT_CAPPED_FOOTER_SNIPPET =
-	"Full output saved. Use the read tool with offset/limit on that path — do not re-run the command to dump everything into context.";
+	"Full log is on disk (tail only in context). Use read with offset/limit on that path — do not re-run the command to dump everything.";
 
 export type BashParams = {
 	command?: string;
@@ -88,15 +93,21 @@ function stripExistingFullOutputFooter(text: string): string {
 	return text;
 }
 
-function truncateTailByLinesAndBytes(
+/**
+ * Keep the **end** of output (tail), never the head.
+ * Drops earlier lines until within maxLines and maxBytes.
+ */
+export function tailByLinesAndBytes(
 	text: string,
-	maxLines: number,
-	maxBytes: number,
-): { text: string; truncated: boolean } {
+	maxLines: number = MAX_BASH_INLINE_LINES,
+	maxBytes: number = MAX_BASH_INLINE_BYTES,
+): { text: string; truncated: boolean; omittedLines: number } {
 	const lines = text.length === 0 ? [] : text.split("\n");
-	// preserve trailing empty from final newline? stock keeps as-is
-	if (lines.length <= maxLines && Buffer.byteLength(text, "utf-8") <= maxBytes) {
-		return { text, truncated: false };
+	const totalLines = lines.length;
+	const totalBytes = Buffer.byteLength(text, "utf-8");
+
+	if (totalLines <= maxLines && totalBytes <= maxBytes) {
+		return { text, truncated: false, omittedLines: 0 };
 	}
 
 	const kept: string[] = [];
@@ -106,7 +117,7 @@ function truncateTailByLinesAndBytes(
 		const add = Buffer.byteLength(line, "utf-8") + (kept.length > 0 ? 1 : 0);
 		if (bytes + add > maxBytes) {
 			if (kept.length === 0) {
-				// single huge line: keep end
+				// Single huge line: keep the end of that line only.
 				const buf = Buffer.from(line, "utf-8");
 				kept.unshift(buf.slice(Math.max(0, buf.length - maxBytes)).toString("utf-8"));
 			}
@@ -115,11 +126,35 @@ function truncateTailByLinesAndBytes(
 		kept.unshift(line);
 		bytes += add;
 	}
-	return { text: kept.join("\n"), truncated: true };
+
+	const omittedLines = Math.max(0, totalLines - kept.length);
+	return { text: kept.join("\n"), truncated: true, omittedLines };
 }
 
-async function persistOutput(text: string): Promise<string> {
-	const dir = await mkdtemp(join(tmpdir(), "pi-bash-policy-"));
+/** Further shrink a tail so estimated tokens fit — still from the end. */
+export function tailToTokenBudget(text: string, maxTokens: number = MAX_BASH_OUTPUT_TOKENS): string {
+	if (estimateTokens(text) <= maxTokens) return text;
+	const budgetChars = Math.max(0, maxTokens) * 4;
+	if (text.length <= budgetChars) return text;
+	let slice = text.slice(text.length - budgetChars);
+	const nl = slice.indexOf("\n");
+	// Drop a partial first line when we cut mid-line.
+	if (nl >= 0 && nl < slice.length - 1) slice = slice.slice(nl + 1);
+	return slice;
+}
+
+function isUnderTempRoot(filePath: string): boolean {
+	const root = resolve(bashLogTempRoot());
+	const abs = resolve(filePath);
+	return abs === root || abs.startsWith(root.endsWith("/") ? root : root + "/");
+}
+
+/**
+ * Write full bash output under the OS temp directory
+ * (`os.tmpdir()` → `$TMPDIR` / `/tmp` / macOS `/var/folders/...`).
+ */
+export async function persistBashLog(text: string): Promise<string> {
+	const dir = await mkdtemp(join(bashLogTempRoot(), "pi-bash-"));
 	const file = join(dir, `output-${randomBytes(4).toString("hex")}.log`);
 	await writeFile(file, text, "utf8");
 	return file;
@@ -137,35 +172,55 @@ export type CapBashResult = {
 };
 
 /**
- * Cap bash tool output for model context. Large output is persisted to a temp
- * file; the model sees a tail + instructions to `read` the file.
+ * Cap bash tool output for model context:
+ * - full log always written to OS temp (or reused if already under temp)
+ * - model only sees the **tail** + footer pointing at the log path
  */
 export async function capBashOutput(input: CapBashInput): Promise<CapBashResult> {
-	const raw = stripExistingFullOutputFooter(input.text);
-	const lineByte = truncateTailByLinesAndBytes(raw, MAX_BASH_INLINE_LINES, MAX_BASH_INLINE_BYTES);
-	const overTokens = estimateTokens(raw) > MAX_BASH_OUTPUT_TOKENS;
+	let raw = stripExistingFullOutputFooter(input.text);
 
-	if (!lineByte.truncated && !overTokens) {
-		return { text: input.text, truncated: false, fullOutputPath: input.fullOutputPath };
-	}
-
-	const fullOutputPath = input.fullOutputPath ?? (await persistOutput(raw));
-
-	let body = lineByte.text;
-	if (estimateTokens(body) > MAX_BASH_OUTPUT_TOKENS) {
-		// Keep tail within token budget: reverse-trick via truncate head of reversed? 
-		// Use truncateToTokenBudget on tail-preferred by taking last N chars first.
-		const budgetChars = MAX_BASH_OUTPUT_TOKENS * 4;
-		if (body.length > budgetChars) {
-			body = body.slice(body.length - budgetChars);
-			const nl = body.indexOf("\n");
-			if (nl > 0 && nl < body.length / 2) body = body.slice(nl + 1);
+	// Prefer full log on disk when stock bash already spilled (may be complete).
+	if (input.fullOutputPath) {
+		try {
+			const fromDisk = await readFile(input.fullOutputPath, "utf8");
+			if (fromDisk.length >= raw.length) raw = fromDisk;
+		} catch {
+			// keep stripped inline text
 		}
 	}
 
+	const tailed = tailByLinesAndBytes(raw, MAX_BASH_INLINE_LINES, MAX_BASH_INLINE_BYTES);
+	const overTokens = estimateTokens(raw) > MAX_BASH_OUTPUT_TOKENS;
+
+	if (!tailed.truncated && !overTokens) {
+		return { text: input.text, truncated: false, fullOutputPath: input.fullOutputPath };
+	}
+
+	// Ensure full log lives under OS temp.
+	let fullOutputPath = input.fullOutputPath;
+	if (!fullOutputPath || !isUnderTempRoot(fullOutputPath)) {
+		fullOutputPath = await persistBashLog(raw);
+	} else {
+		// Path is under temp but content might only be partial inline — rewrite full raw.
+		try {
+			await writeFile(fullOutputPath, raw, "utf8");
+		} catch {
+			fullOutputPath = await persistBashLog(raw);
+		}
+	}
+
+	let body = tailed.text;
+	body = tailToTokenBudget(body, MAX_BASH_OUTPUT_TOKENS);
+
+	const omitted =
+		tailed.omittedLines > 0
+			? `${tailed.omittedLines} earlier lines omitted (tail only). `
+			: "Earlier output omitted (tail only). ";
+
 	const footer =
-		`\n\n[Truncated: showing last ~${MAX_BASH_INLINE_LINES} lines / ${Math.round(MAX_BASH_INLINE_BYTES / 1024)}KB. ` +
-		`Full output: ${fullOutputPath}. ${BASH_OUTPUT_CAPPED_FOOTER_SNIPPET}]`;
+		`\n\n[… ${omitted}` +
+		`Showing last ~${MAX_BASH_INLINE_LINES} lines / ${Math.round(MAX_BASH_INLINE_BYTES / 1024)}KB. ` +
+		`Full log: ${fullOutputPath}. ${BASH_OUTPUT_CAPPED_FOOTER_SNIPPET}]`;
 
 	return {
 		text: body + footer,
@@ -177,8 +232,8 @@ export async function capBashOutput(input: CapBashInput): Promise<CapBashResult>
 const TOOL_DESCRIPTION =
 	`Execute a bash command in the current working directory. Returns stdout and stderr. ` +
 	`Policy: default timeout ${DEFAULT_BASH_TIMEOUT_SECONDS}s when omitted (max ${MAX_BASH_TIMEOUT_SECONDS}s). ` +
-	`Inline output capped to last ~${MAX_BASH_INLINE_LINES} lines / ${Math.round(MAX_BASH_INLINE_BYTES / 1024)}KB / ~${MAX_BASH_OUTPUT_TOKENS} tokens; ` +
-	`full output is saved to a temp file — use the read tool with offset/limit to inspect it. ` +
+	`Large output: inline shows the **tail** (last ~${MAX_BASH_INLINE_LINES} lines / ${Math.round(MAX_BASH_INLINE_BYTES / 1024)}KB); ` +
+	`full log is written under the OS temp dir (TMPDIR/tmp) — use read with offset/limit. ` +
 	`Prefer non-interactive commands; do not run long-lived servers in foreground bash.`;
 
 function makeBashToolDefinition(name: string, label: string) {
@@ -188,7 +243,7 @@ function makeBashToolDefinition(name: string, label: string) {
 		label,
 		description: TOOL_DESCRIPTION,
 		promptSnippet:
-			"Execute bash commands; large output goes to a temp file — read it with offset/limit",
+			"Execute bash; large output → temp log + inline tail only; read the log with offset/limit",
 		parameters: sample.parameters,
 
 		async execute(
@@ -218,7 +273,6 @@ function makeBashToolDefinition(name: string, label: string) {
 				)) as typeof result;
 			} catch (err) {
 				// Stock bash throws on non-zero exit with output in the message.
-				// Cap that payload too so failed long commands don't blow context.
 				if (err instanceof Error && err.message) {
 					const capped = await capBashOutput({ text: err.message });
 					throw new Error(capped.text);
@@ -244,6 +298,7 @@ function makeBashToolDefinition(name: string, label: string) {
 					...(result.details ?? {}),
 					fullOutputPath: capped.fullOutputPath,
 					policyTruncated: true,
+					policyMode: "tail",
 				},
 			};
 		},
@@ -251,8 +306,6 @@ function makeBashToolDefinition(name: string, label: string) {
 }
 
 export function registerBashPolicy(pi: BashPolicyHost): void {
-	// Override built-in `bash` only.
-	// Do NOT register capital `Shell` — pi-xai-oauth Cursor shims own that name for
-	// Composer/Grok Build. Extension tool names must be unique across packages.
+	// Override built-in `bash` only (not capital Shell — extension name conflicts).
 	pi.registerTool(makeBashToolDefinition("bash", "bash") as never);
 }

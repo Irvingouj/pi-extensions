@@ -26,7 +26,7 @@ export function bashLogTempRoot(): string {
 }
 
 export const BASH_OUTPUT_CAPPED_FOOTER_SNIPPET =
-	"Full log is on disk (tail only in context). Use bash_log instead of copying a temporary path. Do not re-run the command to dump everything.";
+	"Full log is on disk (tail only in context). Use read, grep, awk, Python, or another normal tool against the exact quoted path; do not re-run the command to dump everything.";
 
 export type BashParams = {
 	command?: string;
@@ -38,18 +38,6 @@ export type NormalizedBashParams = {
 	command: string;
 	timeout: number;
 };
-
-export type BashLogParams = {
-	offset?: number;
-	limit?: number;
-};
-
-export type NormalizedBashLogParams = {
-	offset: number;
-	limit: number;
-};
-
-let mostRecentBashLogPath: string | undefined;
 
 export function normalizeBashParams(params: BashParams): {
 	params: NormalizedBashParams;
@@ -81,60 +69,6 @@ export function normalizeBashParams(params: BashParams): {
 	}
 
 	return { params: { command, timeout } };
-}
-
-export function normalizeBashLogParams(params: BashLogParams): {
-	params: NormalizedBashLogParams;
-	reject?: string;
-} {
-	const rawOffset = params.offset ?? 1;
-	const rawLimit = params.limit ?? MAX_READ_LOG_LINES;
-	if (!Number.isInteger(rawOffset) || rawOffset < 1) {
-		return { params: { offset: 1, limit: MAX_READ_LOG_LINES }, reject: "bash_log offset must be a positive integer." };
-	}
-	if (!Number.isInteger(rawLimit) || rawLimit < 1) {
-		return { params: { offset: rawOffset, limit: MAX_READ_LOG_LINES }, reject: "bash_log limit must be a positive integer." };
-	}
-	return { params: { offset: rawOffset, limit: Math.min(rawLimit, MAX_READ_LOG_LINES) } };
-}
-
-/** Maximum lines returned by the path-free `bash_log` reader. */
-export const MAX_READ_LOG_LINES = 800;
-
-/** Remember the latest policy-capped log for `bash_log`; exported for focused tests. */
-export function rememberBashLog(path: string | undefined): void {
-	mostRecentBashLogPath = path;
-}
-
-/**
- * Read a slice of the latest persisted bash log without requiring the model to
- * transcribe a temporary filesystem path.
- */
-export async function readMostRecentBashLog(params: NormalizedBashLogParams): Promise<string> {
-	if (!mostRecentBashLogPath) {
-		throw new Error("No persisted bash log is available yet. Run a command whose output is capped first.");
-	}
-
-	const text = await readFile(mostRecentBashLogPath, "utf8");
-	const lines = text.split("\n");
-	if (lines.at(-1) === "") lines.pop();
-	const totalLines = lines.length;
-	if (params.offset > totalLines) {
-		return `(no lines at offset ${params.offset}; latest bash log has ${totalLines} lines)`;
-	}
-
-	const selected = lines.slice(params.offset - 1, params.offset - 1 + params.limit).join("\n");
-	let body = selected;
-	let tokenCapped = false;
-	if (estimateTokens(body) > MAX_BASH_OUTPUT_TOKENS) {
-		body = body.slice(0, MAX_BASH_OUTPUT_TOKENS * 4);
-		const lastNewline = body.lastIndexOf("\n");
-		if (lastNewline > 0) body = body.slice(0, lastNewline);
-		tokenCapped = true;
-	}
-	const endLine = params.offset + Math.max(0, body.split("\n").length - 1);
-	const more = tokenCapped || params.offset + params.limit - 1 < totalLines;
-	return `${body}\n\n[Showing lines ${params.offset}-${endLine} of ${totalLines}.${more ? ` Use bash_log with offset=${endLine + 1} to continue.` : ""}]`;
 }
 
 function getTextFromResult(result: {
@@ -286,8 +220,7 @@ export async function capBashOutput(input: CapBashInput): Promise<CapBashResult>
 	const footer =
 		`\n\n[… ${omitted}` +
 		`Showing last ~${MAX_BASH_INLINE_LINES} lines / ${Math.round(MAX_BASH_INLINE_BYTES / 1024)}KB. ` +
-		`${BASH_OUTPUT_CAPPED_FOOTER_SNIPPET} ` +
-		`Use bash_log({ offset: 1, limit: 200 }) to read it; do not reconstruct the temporary path.]`;
+		`Full log file: \`${fullOutputPath}\`. ${BASH_OUTPUT_CAPPED_FOOTER_SNIPPET}]`;
 
 	return {
 		text: body + footer,
@@ -358,7 +291,6 @@ function makeBashToolDefinition(name: string, label: string) {
 				return result;
 			}
 
-			rememberBashLog(capped.fullOutputPath);
 			return {
 				...result,
 				content: [{ type: "text" as const, text: capped.text }],
@@ -377,23 +309,4 @@ function makeBashToolDefinition(name: string, label: string) {
 export function registerBashPolicy(pi: BashPolicyHost): void {
 	// Override built-in `bash` only (not capital Shell — extension name conflicts).
 	pi.registerTool(makeBashToolDefinition("bash", "bash") as never);
-	pi.registerTool({
-		name: "bash_log",
-		label: "bash_log",
-		description:
-			"Read the latest full bash log after a capped bash result. It accepts only offset and limit, so do not copy or reconstruct a temporary log path.",
-		promptSnippet: "Read the latest capped bash log by offset/limit; never retype its temp path",
-		parameters: {
-			type: "object",
-			properties: {
-				offset: { type: "number", description: "1-based starting line (default 1)" },
-				limit: { type: "number", description: `Number of lines (default/max ${MAX_READ_LOG_LINES})` },
-			},
-		},
-		async execute(_toolCallId: string, rawParams: unknown) {
-			const { params, reject } = normalizeBashLogParams((rawParams ?? {}) as BashLogParams);
-			if (reject) throw new Error(reject);
-			return { content: [{ type: "text" as const, text: await readMostRecentBashLog(params) }] };
-		},
-	} as never);
 }

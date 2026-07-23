@@ -36,7 +36,7 @@ Loop guard + **grep** / **read** / **bash** / **find** / **ls** policy for [pi](
 - Default **timeout 30s** when omitted (max **600s**).
 - Large output: model sees the **tail only** (last ~**200** lines / **24KB** / ~**6k** tokens) — never the head.
 - Full log written under the OS temp dir (`os.tmpdir()` → `$TMPDIR` / `/tmp` / macOS `/var/folders/…`).
-- Use **bash_log** with `offset`/`limit` to read the latest capped bash log; it avoids retyping a fragile temporary path (do not re-run the command to dump everything).
+- Use **read** with `offset`/`limit` or normal shell tools such as `grep`, `awk`, and Python against that file (do not re-run the command to dump everything).
 - Overrides built-in **`bash` only** (not capital `Shell`).
 
 ## Install (once)

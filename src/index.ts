@@ -17,7 +17,9 @@ type ExecResult = {
 };
 
 import { registerBashPolicy } from "./bash-policy.js";
+import { registerFindPolicy } from "./find-policy.js";
 import { registerGrepPolicy } from "./grep-policy.js";
+import { registerLsPolicy } from "./ls-policy.js";
 import { registerReadPolicy } from "./read-policy.js";
 
 type ExtensionAPI = {
@@ -289,11 +291,13 @@ function runJjStatus(pi: ExtensionAPI): Promise<void> {
 
 function registerPolicies(pi: ExtensionAPI) {
 	const registerTool = (tool: unknown) => pi.registerTool(tool);
-	// Built-in overrides only (grep/read/bash). Capital Cursor names (Grep/Shell/Read/…)
+	// Built-in overrides only (grep/read/bash/find/ls). Capital Cursor names (Grep/Shell/Read/Glob/…)
 	// belong to pi-xai-oauth and must not be double-registered.
 	registerGrepPolicy({ registerTool });
 	registerReadPolicy({ registerTool });
 	registerBashPolicy({ registerTool });
+	registerFindPolicy({ registerTool });
+	registerLsPolicy({ registerTool });
 }
 
 export default function (pi: ExtensionAPI) {

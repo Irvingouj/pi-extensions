@@ -1,6 +1,6 @@
 # pi-extensions
 
-Loop guard + **grep** / **read** / **bash** policy for [pi](https://pi.dev). **No copy install** — pi loads this repo via `settings.json` `packages`.
+Loop guard + **grep** / **read** / **bash** / **find** / **ls** policy for [pi](https://pi.dev). **No copy install** — pi loads this repo via `settings.json` `packages`.
 
 ## Policies
 
@@ -18,12 +18,25 @@ Loop guard + **grep** / **read** / **bash** policy for [pi](https://pi.dev). **N
 - Default **400** lines when `limit` omitted (max **800**).
 - Prefer **offset** + **limit**; ~6k token cap on text.
 
+### find (glob)
+
+- Default **100** results when `limit` omitted (max **200**; stock pi is 1000).
+- Rejects bare `**` / `*` / `**/*` over path `.` (too broad — narrow pattern or path).
+- ~**6k** token output budget.
+- Overrides built-in **`find` only** (not capital `Glob` — that is pi-xai-oauth’s Composer shim).
+
+### ls
+
+- Default **100** entries when `limit` omitted (max **200**; stock pi is 500).
+- ~**6k** token output budget.
+- Overrides built-in **`ls` only**.
+
 ### bash
 
 - Default **timeout 30s** when omitted (max **600s**).
 - Large output: model sees the **tail only** (last ~**200** lines / **24KB** / ~**6k** tokens) — never the head.
 - Full log written under the OS temp dir (`os.tmpdir()` → `$TMPDIR` / `/tmp` / macOS `/var/folders/…`).
-- Use **read** with `offset`/`limit` on that path (do not re-run the command to dump everything).
+- Use **bash_log** with `offset`/`limit` to read the latest capped bash log; it avoids retyping a fragile temporary path (do not re-run the command to dump everything).
 - Overrides built-in **`bash` only** (not capital `Shell`).
 
 ## Install (once)
@@ -61,7 +74,7 @@ Edit `src/`, restart pi or reload extensions. No build step.
 ## Coexistence with `pi-xai-oauth`
 
 Pi forbids two packages registering the same **non-built-in** tool name.  
-`pi-xai-oauth` registers Cursor shims (`Grep`, `Shell`, `Read`, …) for Composer/Grok Build.  
-This package only overrides **built-ins** (`grep`, `bash`, `read`) so both can load.
+`pi-xai-oauth` registers Cursor shims (`Grep`, `Shell`, `Read`, `Glob`, …) for Composer/Grok Build.
+This package only overrides **built-ins** (`grep`, `bash`, `read`, `find`, `ls`) so both can load.
 
-On **grok-4.5** the shims are usually inactive (synced off). On **composer / grok-build** the model may call capital `Grep`/`Shell`, which bypass this policy until those shims are hardened upstream or forked.
+On **grok-4.5** the shims are usually inactive (synced off). On **composer / grok-build** the model may call capital `Grep`/`Shell`/`Glob`, which bypass this policy until those shims are hardened upstream or forked.

@@ -8,10 +8,14 @@ import {
 	DEFAULT_BASH_TIMEOUT_SECONDS,
 	MAX_BASH_INLINE_BYTES,
 	MAX_BASH_INLINE_LINES,
+	MAX_READ_LOG_LINES,
 	bashLogTempRoot,
 	capBashOutput,
+	normalizeBashLogParams,
 	normalizeBashParams,
 	persistBashLog,
+	readMostRecentBashLog,
+	rememberBashLog,
 	tailByLinesAndBytes,
 	tailToTokenBudget,
 } from "./bash-policy.js";
@@ -109,7 +113,11 @@ import {
 	assert.ok(result.text.includes("line-499"), "tail keeps end");
 	assert.ok(!result.text.includes("line-0-"), "head dropped from inline");
 	assert.ok(result.text.includes("tail") || result.text.includes("last"), "footer says tail/last");
-	assert.ok(result.text.includes(result.fullOutputPath!), "path in footer");
+	assert.ok(!result.text.includes(result.fullOutputPath!), "footer does not make the model transcribe a path");
+	assert.ok(
+		result.text.includes("bash_log({ offset: 1, limit: 200 })"),
+		"footer gives a path-free log reader call",
+	);
 	assert.ok(
 		result.text.toLowerCase().includes("read") || result.text.includes(BASH_OUTPUT_CAPPED_FOOTER_SNIPPET),
 		"footer guides read tool",
@@ -144,6 +152,22 @@ import {
 	assert.ok(!result.text.includes("x-0\n") && !result.text.startsWith("x-0"), "not head");
 	const disk = await readFile(existing, "utf8");
 	assert.equal(disk, body);
+}
+
+// ── bash_log: latest persisted log, no path argument ─────────────────
+
+{
+	const path = await persistBashLog("one\ntwo\nthree\nfour\n");
+	rememberBashLog(path);
+	const page = await readMostRecentBashLog({ offset: 2, limit: 2 });
+	assert.ok(page.startsWith("two\nthree"));
+	assert.ok(page.includes("Showing lines 2-3 of 4"));
+	assert.ok(page.includes("offset=4"));
+	const normalized = normalizeBashLogParams({ offset: 4, limit: MAX_READ_LOG_LINES + 1 });
+	assert.equal(normalized.reject, undefined);
+	assert.equal(normalized.params.limit, MAX_READ_LOG_LINES);
+	rememberBashLog(undefined);
+	await rm(path, { force: true });
 }
 
 // ── budgets are finite ───────────────────────────────────────────────

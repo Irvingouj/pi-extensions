@@ -5,7 +5,7 @@
 	"scripts": {
 		"check": "tsc --noEmit",
 		"self-check": "tsx src/index.ts",
-		"test": "tsx src/grep-policy.test.ts && tsx src/read-policy.test.ts && tsx src/bash-policy.test.ts"
+		"test": "tsx src/grep-policy.test.ts && tsx src/read-policy.test.ts && tsx src/bash-policy.test.ts && tsx src/find-policy.test.ts && tsx src/ls-policy.test.ts"
 	},
 	"pi": {
 		"extensions": [

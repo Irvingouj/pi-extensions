@@ -22,6 +22,14 @@ export const GREP_OUTPUT_CAPPED_FOOTER =
 export const READ_OUTPUT_CAPPED_FOOTER =
 	"\n\nCapped — use read with offset (start line, 1-based) and limit (line count) to load only the slice you need; continue with offset=lastLine+1.";
 
+/** Appended when find (glob) output hits the token budget (see find-policy). */
+export const FIND_OUTPUT_CAPPED_FOOTER =
+	"\n\nCapped — narrow path/pattern, lower limit, or use a more specific glob (e.g. 'src/**/*.ts').";
+
+/** Appended when ls output hits the token budget (see ls-policy). */
+export const LS_OUTPUT_CAPPED_FOOTER =
+	"\n\nCapped — list a more specific path, lower limit, or use find with a narrow glob.";
+
 /**
  * Truncate text to fit a token budget, preferring to keep the beginning (match list head).
  */
